@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
@@ -17,6 +17,7 @@ from app.config import Settings
 from app.db import create_schema, create_sessionmaker, build_engine
 from app.errors import AppError
 from app.gate import Gate, build_gate
+from app.memory import MemoryService
 from app.policy import PolicyLibrary
 from app.schemas import (
     ApplicationCreate,
@@ -25,6 +26,9 @@ from app.schemas import (
     HealthView,
     MeView,
     MessageCreate,
+    MemoryCreate,
+    MemoryUpdate,
+    MemoryView,
     OrderView,
     ReviewRequest,
 )
@@ -59,6 +63,7 @@ def create_app(settings: Settings | None = None, *, gate: Gate | None = None) ->
     registry = SkillRegistry(settings.skills_dir)
     policies = PolicyLibrary(settings.policies_path)
     tools = ToolDispatcher(policies)
+    memory_service = MemoryService(session_factory)
     agent = CodexAppServerAgent(settings) if settings.agent_backend == "codex" else RulesAgent()
 
     @asynccontextmanager
@@ -96,6 +101,7 @@ def create_app(settings: Settings | None = None, *, gate: Gate | None = None) ->
     app.state.session_factory = session_factory
     app.state.registry = registry
     app.state.policies = policies
+    app.state.memory_service = memory_service
 
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
@@ -118,6 +124,45 @@ def create_app(settings: Settings | None = None, *, gate: Gate | None = None) ->
     @app.get("/api/v1/me", response_model=MeView)
     def me(request: Request, principal: Principal = Depends(get_principal)) -> MeView:
         return _service(request).me(principal)
+
+    @app.get("/api/v1/memories", response_model=list[MemoryView])
+    def list_memories(
+        request: Request, principal: Principal = Depends(get_principal)
+    ) -> list[MemoryView]:
+        return request.app.state.memory_service.list(principal)
+
+    @app.get("/api/v1/memories/{key}", response_model=MemoryView)
+    def get_memory(
+        key: str, request: Request, principal: Principal = Depends(get_principal)
+    ) -> MemoryView:
+        return request.app.state.memory_service.get(principal, key)
+
+    @app.post("/api/v1/memories", response_model=MemoryView, status_code=201)
+    def create_memory(
+        payload: MemoryCreate,
+        request: Request,
+        principal: Principal = Depends(get_principal),
+    ) -> MemoryView:
+        return request.app.state.memory_service.create(principal, payload)
+
+    @app.patch("/api/v1/memories/{key}", response_model=MemoryView)
+    def update_memory(
+        key: str,
+        payload: MemoryUpdate,
+        request: Request,
+        principal: Principal = Depends(get_principal),
+    ) -> MemoryView:
+        return request.app.state.memory_service.update(principal, key, payload)
+
+    @app.delete("/api/v1/memories/{key}", status_code=204)
+    def delete_memory(
+        key: str,
+        request: Request,
+        expected_version: int = Query(ge=1),
+        principal: Principal = Depends(get_principal),
+    ) -> Response:
+        request.app.state.memory_service.delete(principal, key, expected_version)
+        return Response(status_code=204)
 
     @app.get("/api/v1/orders", response_model=list[OrderView])
     def list_orders(
@@ -207,25 +252,25 @@ def create_app(settings: Settings | None = None, *, gate: Gate | None = None) ->
         "/api/v1/applications/{application_id}/confirm",
         response_model=ApplicationView,
     )
-    def confirm(
+    async def confirm(
         application_id: str,
         payload: ConfirmRequest,
         request: Request,
         principal: Principal = Depends(get_principal),
     ) -> ApplicationView:
-        return _service(request).confirm(principal, application_id, payload.revision)
+        return await _service(request).confirm(principal, application_id, payload.revision)
 
     @app.post(
         "/api/v1/applications/{application_id}/review",
         response_model=ApplicationView,
     )
-    def review(
+    async def review(
         application_id: str,
         payload: ReviewRequest,
         request: Request,
         principal: Principal = Depends(require_reviewer),
     ) -> ApplicationView:
-        return _service(request).review(principal, application_id, payload)
+        return await _service(request).review(principal, application_id, payload)
 
     @app.get("/api/v1/review/queue", response_model=list[ApplicationView])
     def review_queue(

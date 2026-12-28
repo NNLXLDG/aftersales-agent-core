@@ -116,7 +116,12 @@ class Message(Base):
 
 
 class MemoryEntry(Base):
-    """Small, server-owned long-term memory store (e.g. default return address)."""
+    """User-owned long-term memory (e.g. default return address).
+
+    Writes only happen through the explicit, authenticated memory API; the
+    model never receives a mutation tool.  ``version`` is the optimistic
+    concurrency token for updates and deletes.
+    """
 
     __tablename__ = "memory_entries"
     __table_args__ = (
@@ -127,6 +132,10 @@ class MemoryEntry(Base):
     user_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     key: Mapped[str] = mapped_column(String(64), nullable=False)
     value: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), default="user", nullable=False)
+    source_application_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )

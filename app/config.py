@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     codex_bin: str = "codex"
     codex_model: str = ""
     codex_timeout_seconds: float = 180.0
+    turn_timeout_seconds: float = 240.0
     codex_user_root: Path = PROJECT_ROOT / "data" / "users"
 
     skills_dir: Path = PROJECT_ROOT / "skills"

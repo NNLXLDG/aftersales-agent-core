@@ -120,3 +120,30 @@ def test_codex_failure_retries_then_falls_back(client):
     assert "turn.fallback" in actions
     completed = [row for row in audit if row["action"] == "turn.completed"][-1]
     assert completed["detail"]["fallback_used"] is True
+
+
+def test_whole_turn_timeout_is_reported_and_audited(client, settings):
+    import asyncio
+
+    class SlowAgent:
+        name = "rules"
+
+        async def stream(self, _request):
+            await asyncio.sleep(5)
+            yield  # pragma: no cover
+
+    service = client.app.state.service
+    service.agent = SlowAgent()
+    settings.turn_timeout_seconds = 0.05
+    response = client.post(
+        "/api/v1/applications",
+        headers=DEMO,
+        json={"order_id": "A100", "message": "耳机左耳没声音，想换货"},
+    )
+    assert response.status_code == 504
+    assert response.json()["code"] == "turn_timeout"
+
+    app_id = client.get("/api/v1/applications", headers=DEMO).json()[0]["id"]
+    audit = client.get(f"/api/v1/applications/{app_id}/audit", headers=DEMO).json()
+    failed = [row for row in audit if row["action"] == "turn.failed"]
+    assert failed and failed[-1]["detail"]["code"] == "turn_timeout"

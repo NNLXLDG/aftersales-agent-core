@@ -19,7 +19,7 @@ dependencies = [
 dev = [
     "pytest>=8,<10",
     "pytest-asyncio>=0.24,<2",
-    "fakeredis>=2.25,<3",
+    "fakeredis[lua]>=2.25,<3",
 ]
 
 [tool.pytest.ini_options]

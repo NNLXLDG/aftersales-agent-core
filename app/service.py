@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import secrets
 import time
 import uuid
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 
@@ -37,6 +40,22 @@ from app.schemas import (
 )
 from app.skills import Skill, SkillRegistry
 from app.tools import ToolContext, ToolDenied, ToolDispatcher
+
+logger = logging.getLogger(__name__)
+
+
+async def _until_deadline(source, deadline: float):
+    """Iterate an async event stream, enforcing one whole-turn deadline."""
+    iterator = source.__aiter__()
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError("turn deadline exceeded")
+        try:
+            event = await asyncio.wait_for(iterator.__anext__(), timeout=remaining)
+        except StopAsyncIteration:
+            return
+        yield event
 
 
 class AfterSalesService:
@@ -313,6 +332,9 @@ class AfterSalesService:
         if token is None:
             raise conflict("turn_in_progress", "该 thread 正在处理上一轮请求，请稍后重试")
 
+        renewal = asyncio.create_task(
+            self._renew_turn_lock(lease_key, token), name="turn-lock-renewal"
+        )
         started = time.perf_counter()
         try:
             with self.sf() as db:
@@ -345,7 +367,9 @@ class AfterSalesService:
                 memory = {
                     row.key: row.value
                     for row in db.scalars(
-                        select(MemoryEntry).where(MemoryEntry.user_id == principal.user_id)
+                        select(MemoryEntry)
+                        .where(MemoryEntry.user_id == principal.user_id)
+                        .order_by(MemoryEntry.key)
                     ).all()
                 }
                 db.add(Message(application_id=app.id, role="user", content=payload.message))
@@ -394,11 +418,12 @@ class AfterSalesService:
             attempt = 0
             fallback_used = False
 
+            turn_deadline = asyncio.get_running_loop().time() + self.settings.turn_timeout_seconds
             while True:
                 attempt += 1
                 decision = None
                 try:
-                    async for event in self.agent.stream(request):
+                    async for event in _until_deadline(self.agent.stream(request), turn_deadline):
                         if event.type == "thread":
                             codex_thread_id = event.data.get("codex_thread_id")
                             yield {"event": "thread", "data": {"codex_thread_id": codex_thread_id}}
@@ -477,6 +502,22 @@ class AfterSalesService:
                             )
                             db.commit()
                     raise AppError(502, "agent_failed", "售后 Agent 暂时不可用，请稍后重试") from exc
+                except TimeoutError as exc:
+                    with self.sf() as db:
+                        app = db.get(Application, app_id)
+                        if app is not None:
+                            self._audit(
+                                db,
+                                user_id=principal.user_id,
+                                action="turn.failed",
+                                status="error",
+                                application_id=app.id,
+                                thread_id=app.thread_id,
+                                detail={"code": "turn_timeout", "attempt": attempt},
+                                duration_ms=int((time.perf_counter() - started) * 1000),
+                            )
+                            db.commit()
+                    raise AppError(504, "turn_timeout", "本轮处理超时，请稍后重试") from exc
 
             if decision is None:
                 raise AppError(502, "agent_failed", "售后 Agent 未返回可用结果")
@@ -512,7 +553,25 @@ class AfterSalesService:
                 view = self._view(db, app)
                 yield {"event": "done", "data": view.model_dump(mode="json")}
         finally:
+            renewal.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewal
             await self.gate.release_lock(lease_key, token)
+
+    async def _renew_turn_lock(self, key: str, token: str) -> None:
+        interval = max(0.05, self.settings.turn_lock_ttl_seconds / 3)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                extended = await self.gate.extend_lock(
+                    key, token, self.settings.turn_lock_ttl_seconds
+                )
+            except Exception:
+                logger.exception("failed to renew turn lock: %s", key)
+                return
+            if not extended:
+                logger.warning("turn lock lost or expired: %s", key)
+                return
 
     def _apply_decision(
         self,
@@ -594,89 +653,118 @@ class AfterSalesService:
         elif app.status == "pending_review":
             app.reply = f"申请已提交客服审核（第 {app.revision} 版）。"
 
-    def confirm(self, principal, app_id: str, revision: int) -> ApplicationView:
+    async def confirm(self, principal, app_id: str, revision: int) -> ApplicationView:
         with self.sf() as db:
-            app = self._get_app(db, app_id)
-            self._authorize_owner(app, principal)
-            if app.confirmed_revision == revision and app.status == "pending_review":
-                return self._view(db, app)  # idempotent retry
-            if app.status != "awaiting_confirmation":
-                raise conflict("invalid_state", "当前申请不在待确认状态")
-            if app.revision != revision:
-                raise conflict("stale_revision", "草稿版本已更新，请刷新后再确认")
-            app.confirmed_revision = revision
-            app.status = "pending_review"
-            app.reply = f"申请已提交客服审核（第 {revision} 版）。"
-            self._audit(
-                db,
-                user_id=principal.user_id,
-                action="application.confirmed",
-                application_id=app.id,
-                thread_id=app.thread_id,
-                detail={"revision": revision},
-            )
-            db.commit()
-            return self._view(db, app)
+            initial = self._get_app(db, app_id)
+            self._authorize_owner(initial, principal)
+            thread_id = initial.thread_id
 
-    def review(self, principal, app_id: str, payload: ReviewRequest) -> ApplicationView:
+        # confirm, review and message turns all serialize on the same thread
+        # lease.  A review cannot race a supplement/revision change.
+        lease_key = f"lock:turn:{thread_id}"
+        token = await self.gate.acquire_lock(
+            lease_key, self.settings.turn_lock_ttl_seconds
+        )
+        if token is None:
+            raise conflict("turn_in_progress", "该 thread 正在处理上一轮请求，请稍后重试")
+        try:
+            with self.sf() as db:
+                app = self._get_app(db, app_id)
+                self._authorize_owner(app, principal)
+                if app.confirmed_revision == revision and app.status == "pending_review":
+                    return self._view(db, app)  # idempotent retry
+                if app.status != "awaiting_confirmation":
+                    raise conflict("invalid_state", "当前申请不在待确认状态")
+                if app.revision != revision:
+                    raise conflict("stale_revision", "草稿版本已更新，请刷新后再确认")
+                app.confirmed_revision = revision
+                app.status = "pending_review"
+                app.reply = f"申请已提交客服审核（第 {revision} 版）。"
+                self._audit(
+                    db,
+                    user_id=principal.user_id,
+                    action="application.confirmed",
+                    application_id=app.id,
+                    thread_id=app.thread_id,
+                    detail={"revision": revision},
+                )
+                db.commit()
+                return self._view(db, app)
+        finally:
+            await self.gate.release_lock(lease_key, token)
+
+    async def review(self, principal, app_id: str, payload: ReviewRequest) -> ApplicationView:
         if not principal.is_reviewer:
             raise forbidden("该接口仅客服审核角色可用")
         with self.sf() as db:
-            app = self._get_app(db, app_id)
+            initial = self._get_app(db, app_id)
+            thread_id = initial.thread_id
 
-            # An idempotent repeat of the successful approval returns the same
-            # ticket instead of trying to insert another one.
-            if (
-                app.status == "approved"
-                and payload.decision == "approve"
-                and app.revision == payload.revision
-            ):
-                return self._view(db, app)
-            if app.status != "pending_review":
-                raise conflict("invalid_state", "当前申请不在待审核状态")
-            if app.revision != payload.revision:
-                raise conflict("stale_revision", "审批版本已过期，请刷新后重试")
+        lease_key = f"lock:turn:{thread_id}"
+        token = await self.gate.acquire_lock(
+            lease_key, self.settings.turn_lock_ttl_seconds
+        )
+        if token is None:
+            raise conflict("turn_in_progress", "该 thread 正在处理请求，请稍后重试")
+        try:
+            with self.sf() as db:
+                app = self._get_app(db, app_id)
 
-            if payload.decision == "approve":
-                ctx = ToolContext(
-                    user_id=principal.user_id,
-                    actor_role=principal.role,
-                    application_id=app.id,
-                    thread_id=app.thread_id,
-                    session=db,
-                    policies=self.policies,
-                )
-                try:
-                    result = self.tools.invoke(
-                        "create_ticket",
-                        {"application_id": app.id, "revision": payload.revision},
-                        ctx,
+                # An idempotent repeat of the successful approval returns the same
+                # ticket instead of trying to insert another one.
+                if (
+                    app.status == "approved"
+                    and payload.decision == "approve"
+                    and app.revision == payload.revision
+                ):
+                    return self._view(db, app)
+                if app.status != "pending_review":
+                    raise conflict("invalid_state", "当前申请不在待审核状态")
+                if app.revision != payload.revision:
+                    raise conflict("stale_revision", "审批版本已过期，请刷新后重试")
+
+                if payload.decision == "approve":
+                    ctx = ToolContext(
+                        user_id=principal.user_id,
+                        actor_role=principal.role,
+                        application_id=app.id,
+                        thread_id=app.thread_id,
+                        session=db,
+                        policies=self.policies,
                     )
-                except ToolDenied as exc:
-                    raise conflict(exc.code, exc.message) from exc
-                app.status = "approved"
-                app.reply = f"客服审核通过，工单已创建（{result['ticket_id']}）。"
-                self._audit(
-                    db,
-                    user_id=principal.user_id,
-                    action="ticket.created",
-                    application_id=app.id,
-                    thread_id=app.thread_id,
-                    detail={"ticket_id": result["ticket_id"], "existing": result["existing"]},
-                )
-            else:
-                app.status = "rejected"
-                app.reply = "客服审核未通过。" + (f"说明：{payload.note}" if payload.note else "")
-                self._audit(
-                    db,
-                    user_id=principal.user_id,
-                    action="application.rejected",
-                    application_id=app.id,
-                    thread_id=app.thread_id,
-                    detail={"note": payload.note or "", "revision": payload.revision},
-                )
-            db.commit()
-            return self._view(db, app)
+                    try:
+                        result = self.tools.invoke(
+                            "create_ticket",
+                            {"application_id": app.id, "revision": payload.revision},
+                            ctx,
+                        )
+                    except ToolDenied as exc:
+                        raise conflict(exc.code, exc.message) from exc
+                    app.status = "approved"
+                    app.reply = f"客服审核通过，工单已创建（{result['ticket_id']}）。"
+                    self._audit(
+                        db,
+                        user_id=principal.user_id,
+                        action="ticket.created",
+                        application_id=app.id,
+                        thread_id=app.thread_id,
+                        detail={"ticket_id": result["ticket_id"], "existing": result["existing"]},
+                    )
+                else:
+                    app.status = "rejected"
+                    app.reply = "客服审核未通过。" + (f"说明：{payload.note}" if payload.note else "")
+                    self._audit(
+                        db,
+                        user_id=principal.user_id,
+                        action="application.rejected",
+                        application_id=app.id,
+                        thread_id=app.thread_id,
+                        detail={"note": payload.note or "", "revision": payload.revision},
+                    )
+                db.commit()
+                return self._view(db, app)
+        finally:
+            await self.gate.release_lock(lease_key, token)
 
     def audit_trail(self, principal, app_id: str) -> list[dict[str, Any]]:
         with self.sf() as db:

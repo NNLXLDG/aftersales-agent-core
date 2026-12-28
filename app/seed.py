@@ -6,7 +6,7 @@ from datetime import date
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import MemoryEntry, Order
+from app.models import MemoryEntry, Order, utcnow
 
 
 def seed_demo_data(session: Session, path: str) -> None:
@@ -28,6 +28,13 @@ def seed_demo_data(session: Session, path: str) -> None:
         )
     for item in raw.get("memory", []):
         session.add(
-            MemoryEntry(user_id=item["user_id"], key=item["key"], value=item["value"])
+            MemoryEntry(
+                user_id=item["user_id"],
+                key=item["key"],
+                value=item["value"],
+                version=1,
+                source="seed",
+                confirmed_at=utcnow(),
+            )
         )
     session.commit()

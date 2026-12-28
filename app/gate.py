@@ -13,6 +13,7 @@ class Gate(Protocol):
 
     async def acquire_lock(self, key: str, ttl_seconds: int) -> str | None: ...
     async def release_lock(self, key: str, token: str) -> None: ...
+    async def extend_lock(self, key: str, token: str, ttl_seconds: int) -> bool: ...
     async def allow_request(self, key: str, limit: int, window_seconds: int) -> tuple[bool, int]: ...
     async def close(self) -> None: ...
 
@@ -39,6 +40,14 @@ class MemoryGate:
         current = self._locks.get(key)
         if current and current[0] == token:
             self._locks.pop(key, None)
+
+    async def extend_lock(self, key: str, token: str, ttl_seconds: int) -> bool:
+        now = time.monotonic()
+        current = self._locks.get(key)
+        if not current or current[0] != token or current[1] <= now:
+            return False
+        self._locks[key] = (token, now + ttl_seconds)
+        return True
 
     async def allow_request(self, key: str, limit: int, window_seconds: int) -> tuple[bool, int]:
         now = time.monotonic()
@@ -69,6 +78,14 @@ return count
 """
 
 
+_EXTEND_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+  return redis.call('expire', KEYS[1], ARGV[2])
+end
+return 0
+"""
+
+
 class RedisGate:
     """Redis lock + fixed-window rate limiter shared by multiple workers."""
 
@@ -89,6 +106,10 @@ class RedisGate:
             # A lost connection must not hide the original request error; TTL
             # will eventually expire the lease.
             return None
+
+    async def extend_lock(self, key: str, token: str, ttl_seconds: int) -> bool:
+        extended = await self.redis.eval(_EXTEND_LUA, 1, key, token, ttl_seconds)
+        return bool(extended)
 
     async def allow_request(self, key: str, limit: int, window_seconds: int) -> tuple[bool, int]:
         count = int(await self.redis.eval(_RATE_LUA, 1, key, window_seconds))

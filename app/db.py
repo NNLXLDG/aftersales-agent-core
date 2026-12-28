@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -36,5 +36,34 @@ def create_sessionmaker(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
 
 
+def _backfill_memory_schema(engine: Engine) -> None:
+    """Small forward-only migration for the memory v1 columns.
+
+    ``create_all`` does not add columns to an existing table.  The repository
+    keeps a local SQLite file across runs, so add the new memory columns in
+    place instead of asking the user to delete their data.
+    """
+    columns = {column["name"] for column in inspect(engine).get_columns("memory_entries")}
+    additions = {
+        "version": "INTEGER NOT NULL DEFAULT 1",
+        "source": "VARCHAR(32) NOT NULL DEFAULT 'seed'",
+        "source_application_id": "VARCHAR(64)",
+        "confirmed_at": "DATETIME",
+    }
+    with engine.begin() as connection:
+        for name, ddl_type in additions.items():
+            if name not in columns:
+                connection.execute(
+                    text(f"ALTER TABLE memory_entries ADD COLUMN {name} {ddl_type}")
+                )
+        connection.execute(
+            text(
+                "UPDATE memory_entries SET confirmed_at = updated_at "
+                "WHERE confirmed_at IS NULL"
+            )
+        )
+
+
 def create_schema(engine: Engine) -> None:
     Base.metadata.create_all(engine)
+    _backfill_memory_schema(engine)

@@ -39,6 +39,35 @@ class ReviewRequest(StrictModel):
     note: str | None = Field(default=None, max_length=1000)
 
 
+class MemoryCreate(StrictModel):
+    """A user-confirmed long-term memory item."""
+
+    key: str = Field(
+        min_length=2,
+        max_length=48,
+        pattern=r"^[a-z][a-z0-9_]{1,47}$",
+        description="稳定键名，如 shipping_address / preferred_return_address",
+    )
+    value: str = Field(min_length=1, max_length=1000)
+    source_application_id: str | None = Field(default=None, max_length=64)
+
+
+class MemoryUpdate(StrictModel):
+    value: str = Field(min_length=1, max_length=1000)
+    expected_version: int = Field(ge=1)
+
+
+class MemoryView(BaseModel):
+    id: int
+    key: str
+    value: str
+    version: int
+    source: str
+    source_application_id: str | None = None
+    confirmed_at: datetime | None = None
+    updated_at: datetime
+
+
 class AgentDecision(StrictModel):
     """Structured output requested from the agent backend.
 

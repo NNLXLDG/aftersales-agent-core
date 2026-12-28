@@ -103,3 +103,45 @@ def test_user_runtime_has_own_copies_of_skills(settings):
     assert (skills_dir / "return" / "SKILL.md").stat().st_mode & 0o222 == 0
     # Shared source stays untouched by per-user materialization.
     assert not (settings.skills_dir / ".system").exists()
+
+
+@pytest.mark.asyncio
+async def test_memory_gate_extend_lock():
+    import asyncio
+
+    gate = MemoryGate()
+    token = await gate.acquire_lock("lock:turn:renew", 30)
+    assert token is not None
+    assert await gate.extend_lock("lock:turn:renew", token, 30) is True
+    assert await gate.extend_lock("lock:turn:renew", "wrong-token", 30) is False
+    await gate.release_lock("lock:turn:renew", token)
+    assert await gate.extend_lock("lock:turn:renew", token, 30) is False
+
+
+@pytest.mark.asyncio
+async def test_redis_gate_lock_renew_release_and_rate_limit():
+    from fakeredis.aioredis import FakeRedis
+
+    from app.gate import RedisGate
+
+    redis = FakeRedis(decode_responses=True)
+    gate = RedisGate(redis)
+    token = await gate.acquire_lock("lock:turn:redis", 30)
+    assert token is not None
+    assert await gate.acquire_lock("lock:turn:redis", 30) is None
+    assert await gate.extend_lock("lock:turn:redis", "wrong", 30) is False
+    assert await gate.extend_lock("lock:turn:redis", token, 30) is True
+
+    # A wrong holder must not delete the active lease.
+    await gate.release_lock("lock:turn:redis", "wrong")
+    assert await gate.acquire_lock("lock:turn:redis", 30) is None
+    await gate.release_lock("lock:turn:redis", token)
+    new_token = await gate.acquire_lock("lock:turn:redis", 30)
+    assert new_token is not None
+    await gate.release_lock("lock:turn:redis", new_token)
+
+    assert await gate.allow_request("rate:redis", 2, 60) == (True, 1)
+    assert await gate.allow_request("rate:redis", 2, 60) == (True, 2)
+    allowed, count = await gate.allow_request("rate:redis", 2, 60)
+    assert allowed is False and count == 3
+    await gate.close()

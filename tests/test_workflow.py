@@ -171,3 +171,58 @@ def test_unknown_intent_asks_for_clarification(client):
     assert body["draft"] is None
     assert "无理由退货" in body["reply"]
     assert "质量故障换货" in body["reply"]
+
+
+def test_confirm_and_review_share_the_thread_lease(client):
+    import asyncio
+
+    created = _create(client, "耳机左耳没声音，想换货").json()
+    app_id = created["id"]
+    thread_id = created["thread_id"]
+    supplemented = client.post(
+        f"/api/v1/applications/{app_id}/messages",
+        headers=DEMO,
+        json={"message": "视频凭证编号：VID-001"},
+    ).json()
+    revision = supplemented["revision"]
+    gate = client.app.state.gate
+    lease_key = f"lock:turn:{thread_id}"
+
+    token = asyncio.run(gate.acquire_lock(lease_key, 30))
+    assert token is not None
+    try:
+        blocked = client.post(
+            f"/api/v1/applications/{app_id}/confirm",
+            headers=DEMO,
+            json={"revision": revision},
+        )
+        assert blocked.status_code == 409
+        assert blocked.json()["code"] == "turn_in_progress"
+    finally:
+        asyncio.run(gate.release_lock(lease_key, token))
+
+    assert client.post(
+        f"/api/v1/applications/{app_id}/confirm",
+        headers=DEMO,
+        json={"revision": revision},
+    ).status_code == 200
+
+    token = asyncio.run(gate.acquire_lock(lease_key, 30))
+    assert token is not None
+    try:
+        blocked = client.post(
+            f"/api/v1/applications/{app_id}/review",
+            headers=REVIEWER,
+            json={"decision": "approve", "revision": revision},
+        )
+        assert blocked.status_code == 409
+        assert blocked.json()["code"] == "turn_in_progress"
+    finally:
+        asyncio.run(gate.release_lock(lease_key, token))
+
+    approved = client.post(
+        f"/api/v1/applications/{app_id}/review",
+        headers=REVIEWER,
+        json={"decision": "approve", "revision": revision},
+    )
+    assert approved.status_code == 200

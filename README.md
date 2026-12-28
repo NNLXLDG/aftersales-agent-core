@@ -10,12 +10,13 @@
 
 - **鉴权与租户隔离**：Bearer Token → `user_id` 固定在服务端。订单、申请、记忆、thread、写入操作都按 `user_id` 过滤；另一个用户猜测 `application_id` 时返回 404。
 - **Codex app-server 接入**：每个 `user_id` 有独立的 `workspace/` 与 `codex_home/`，启动 app-server 时设置 `CODEX_HOME`，同一用户的后续轮次走 `thread/resume`。网关消费 `thread/turn/item` 通知，并通过 SSE 转发 `turn.started` / `delta` / `done`。
+- **用户长期记忆**：`memory_entries` 按 `user_id` 分区，每条有 `key`、`value`、`version`、`source`；用户通过 `/api/v1/memories` 显式创建、修改、删除，修改/删除要求当前版本，CAS 失败返回 409。每轮只把当前用户的记忆放进 prompt，模型没有写记忆的工具。
 - **渐进式 Skill 加载**：`skills/<场景>/SKILL.md` 的 frontmatter 包含 name、description、triggers 与 required。启动时只注入目录摘要，命中后由网关加载该场景正文。
 - **条款原文、无向量检索**：`knowledge/policies.json` 按品类、意图、生效日期精确筛选，返回条款原文。没有 embedding / vector store。
 - **工具白名单**：只有 `query_order`、`read_policy`、`create_ticket`。参数模型 `extra="forbid"`，任何 `user_id` / `thread_id` 覆盖尝试都会以 `context_override_denied` 拒绝。`user_id` 只来自 `ToolContext`。
 - **修订与审核状态机**：草稿内容变化 → `revision += 1`；用户确认的版本必须等于当前 revision；旧 revision 的确认或审核返回 409 `stale_revision`。客服批准后才建单，`tickets.application_id` 有唯一约束。
-- **Redis 串行化与限流**：同一 `thread_id` 的 resume/turn 使用 `SET NX EX` 分布式锁串行执行；用户维度固定窗口限流。默认不配 Redis 时用进程内实现，方便本地单进程演示。
-- **重试与降级**：Codex 调用失败/超时/结构不合法时，失败尝试会记录审计；有限重试后可选降级到确定性规则后端。默认 1 次重试。
+- **Redis 串行化与限流**：同一 `thread_id` 的 message / confirm / review 共用一把 `SET NX EX` 分布式锁，锁在长 turn 中自动续期；用户维度固定窗口限流。默认不配 Redis 时用进程内实现，方便本地单进程演示。
+- **重试与降级**：Codex 调用失败/超时/结构不合法时，失败尝试会记录审计；有限重试后可选降级到确定性规则后端。默认 1 次重试，整轮另有 240 秒硬超时。
 - **回归评测**：`evals/cases.jsonl` 覆盖误触发、缺字段追问、越权上下文输入等场景；`python -m app.evaluation` 输出准确率、缺字段准确率、P95 等指标。
 
 ## 状态机
@@ -75,13 +76,14 @@ app/
   agent.py        结构化 AgentDecision、规则后端、prompt 构造
   skills.py       SKILL.md frontmatter 解析与渐进披露
   policy.py       条款原文精确查询
+  memory.py       用户长期记忆 CRUD 与版本 CAS
   tools.py        三个白名单工具与服务端上下文
   gate.py         Redis 锁/限流 + 内存本地实现
   evaluation.py   离线回归评测
 skills/           return / exchange 的 SKILL.md
 knowledge/        合成订单、长期记忆与条款原文
 evals/cases.jsonl  回归用例
-tests/            18 项 pytest 测试
+tests/            26 项 pytest 测试
 ```
 
 ## 快速开始（本地，无需模型）
@@ -155,7 +157,7 @@ uv run pytest -q
 uv run python -m app.evaluation
 ```
 
-2026-12-28 本次重建后：`18 passed`；离线评测 14 个用例全部通过。
+2026-12-28 本次重建后：`26 passed`；离线评测 14 个用例全部通过。
 
 评测只针对**确定性规则后端**的意图路由与缺字段追问，不能冒充真实 Codex 的线上指标。简历里的 `[X]` 占位符应在实际跑过 Codex 回归与压测后再填。评测明细在 `evals/cases.jsonl`；把失败样例补进去后重新运行即可得到新的指标。
 
@@ -210,6 +212,6 @@ docker compose up -d mysql redis
 
 ## 本地验证记录
 
-- `uv run pytest -q`：18 passed。
+- `uv run pytest -q`：26 passed。
 - `uv run python -m app.evaluation`：14/14 离线用例通过，`trigger_accuracy=1.0`、`missing_field_accuracy=1.0`。
 - 用本机 ChatGPT.app 自带的 `codex-cli 0.180.0-alpha.5.1` 实测通过 `initialize → thread/start → turn/start → turn/completed`，第二轮成功走 `thread/resume → turn/start` 并抽取 `VID-001` 生成草稿。真实测试使用临时 CODEX_HOME，未把登录文件复制进仓库。
