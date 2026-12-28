@@ -127,6 +127,15 @@ curl -N -X POST http://127.0.0.1:8000/api/v1/applications/<APP_ID>/messages/stre
   -d '{"message":"补充说明：左耳完全无声"}'
 ```
 
+如果想用脚本走一遍实际的 HTTP 调用（服务需先启动）：
+
+```bash
+# 另开一个终端，保持 uvicorn 运行
+uv run python scripts/http_demo.py
+```
+
+脚本会依次创建申请、补凭证、确认、用 reviewer-token 审核，并打印工单 id。
+
 演示 Token（`.env.example`）：
 
 | Token | user_id | role |

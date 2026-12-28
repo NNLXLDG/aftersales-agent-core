@@ -1,4 +1,4 @@
-.PHONY: sync run test eval demo
+.PHONY: sync run test eval demo http-demo
 
 sync:
 	uv sync
@@ -14,3 +14,6 @@ eval:
 
 demo:
 	uv run python scripts/demo_flow.py
+
+http-demo:
+	uv run python scripts/http_demo.py
