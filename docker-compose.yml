@@ -1,0 +1,48 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: after_sales
+      MYSQL_USER: sales
+      MYSQL_PASSWORD: sales
+      MYSQL_ROOT_PASSWORD: root
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-psales"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    environment:
+      SALES_DATABASE_URL: mysql+pymysql://sales:sales@mysql:3306/after_sales?charset=utf8mb4
+      SALES_REDIS_URL: redis://redis:6379/0
+      SALES_AGENT_BACKEND: rules
+      SALES_TOKENS: ${SALES_TOKENS:-demo-token=demo:customer,other-token=other:customer,reviewer-token=reviewer:reviewer}
+    ports:
+      - "8000:8000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  mysql_data:

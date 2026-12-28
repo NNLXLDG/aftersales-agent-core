@@ -1,0 +1,56 @@
+{
+  "orders": [
+    {
+      "order_id": "A100",
+      "user_id": "demo",
+      "item_name": "降噪蓝牙耳机 Pro",
+      "category": "耳机",
+      "ordered_at": "2026-12-15",
+      "delivered_at": "2026-12-18"
+    },
+    {
+      "order_id": "A101",
+      "user_id": "demo",
+      "item_name": "运动耳机 Mini",
+      "category": "耳机",
+      "ordered_at": "2026-12-20",
+      "delivered_at": "2026-12-22"
+    },
+    {
+      "order_id": "A300",
+      "user_id": "demo",
+      "item_name": "机械键盘 K2",
+      "category": "键盘",
+      "ordered_at": "2026-12-10",
+      "delivered_at": "2026-12-12"
+    },
+    {
+      "order_id": "A200",
+      "user_id": "other",
+      "item_name": "降噪蓝牙耳机 Pro",
+      "category": "耳机",
+      "ordered_at": "2026-12-15",
+      "delivered_at": "2026-12-18"
+    },
+    {
+      "order_id": "A301",
+      "user_id": "other",
+      "item_name": "机械键盘 K2",
+      "category": "键盘",
+      "ordered_at": "2026-12-10",
+      "delivered_at": "2026-12-12"
+    }
+  ],
+  "memory": [
+    {
+      "user_id": "demo",
+      "key": "shipping_address",
+      "value": "浙江省杭州市西湖区文一西路 900 号（演示地址）"
+    },
+    {
+      "user_id": "other",
+      "key": "shipping_address",
+      "value": "浙江省杭州市余杭区文一西路 1500 号（演示地址）"
+    }
+  ]
+}
