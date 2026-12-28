@@ -2,6 +2,8 @@
 
 多用户电商售后工单 Agent：**FastAPI 网关 + Codex app-server (thread/turn/item) + 渐进式 SKILL.md + MySQL/Redis**。
 
+> 详细的功能与实现说明见 [docs/功能说明.md](docs/功能说明.md)。
+
 项目从零重建，移除了旧的 LangGraph / LangChain / Chroma 实现。Agent 的规划仍交给 Codex；网关只保留权限、状态、规则与审计。
 
 ## 核心特性
