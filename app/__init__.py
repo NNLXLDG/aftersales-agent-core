@@ -1,1 +1,1 @@
-"""After-sales ticket agent service."""
+"""Multi-tenant e-commerce after-sales Agent backend."""

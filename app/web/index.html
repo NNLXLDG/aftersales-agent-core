@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>售后 Agent 演示</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">AFTER-SALES AGENT · PHASE 4</p>
+          <h1>售后 Agent 演示</h1>
+          <p class="subtitle">订单直查 · Agent 对话 · 草稿确认 · 客服审核</p>
+        </div>
+        <div class="topbar-right">
+          <div id="health-chip" class="status-chip">检查服务…</div>
+          <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">API Docs</a>
+        </div>
+      </header>
+
+      <section class="panel auth-panel">
+        <div class="field">
+          <label for="buyer-token">买家 Token</label>
+          <input
+            id="buyer-token"
+            value="demo-buyer-token"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <div class="field">
+          <label for="reviewer-token">客服 Token</label>
+          <input
+            id="reviewer-token"
+            value="reviewer-token"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <div class="auth-actions">
+          <button id="refresh-btn" class="btn secondary" type="button">刷新订单与队列</button>
+          <span class="hint">本地演示 token；不会写入后端配置。</span>
+        </div>
+      </section>
+
+      <p id="global-message" class="toast hidden" role="status"></p>
+
+      <div class="layout">
+        <main class="column main-column">
+          <section class="panel">
+            <div class="section-head">
+              <div>
+                <h2>订单卡片</h2>
+                <p class="section-subtitle">
+                  鉴权后直查订单，<strong>不调用模型，也不占模型队列</strong>。
+                </p>
+              </div>
+              <span id="order-count" class="pill">0 个订单</span>
+            </div>
+            <div id="order-detail" class="order-detail hidden"></div>
+            <div id="order-grid" class="order-grid"></div>
+          </section>
+
+          <section class="panel chat-panel">
+            <div class="section-head">
+              <div>
+                <h2>Agent 对话</h2>
+                <p id="chat-context" class="section-subtitle">
+                  先选择一张订单卡片发起或继续售后。
+                </p>
+              </div>
+              <span id="turn-status" class="pill subtle">空闲</span>
+            </div>
+            <div id="message-list" class="message-list" aria-live="polite"></div>
+            <div class="composer">
+              <textarea
+                id="message-input"
+                rows="2"
+                maxlength="4000"
+                placeholder="例如：我想无理由退货，耳机还没拆封，买错了。"
+              ></textarea>
+              <div class="composer-actions">
+                <button id="send-btn" class="btn primary" type="button">发送</button>
+                <button id="stop-btn" class="btn secondary hidden" type="button">停止</button>
+              </div>
+            </div>
+            <div id="evidence-panel" class="evidence-panel hidden">
+              <div>
+                <strong>故障凭证</strong>
+                <span class="hint">故障换货需要 ev_ 开头的凭证编号</span>
+              </div>
+              <div class="evidence-actions">
+                <input
+                  id="evidence-file"
+                  type="file"
+                  accept="video/mp4,video/quicktime,video/webm"
+                />
+                <button id="upload-btn" class="btn secondary" type="button">上传凭证</button>
+              </div>
+              <div id="evidence-result" class="evidence-result"></div>
+            </div>
+          </section>
+        </main>
+
+        <aside class="column side-column">
+          <section class="panel state-panel">
+            <div class="section-head">
+              <div>
+                <h2>申请状态</h2>
+                <p class="section-subtitle">服务端事实与草稿版本</p>
+              </div>
+              <span id="state-badge" class="pill">未选择</span>
+            </div>
+            <div id="state-content" class="state-content empty">
+              选择订单后显示申请详情。
+            </div>
+            <div class="confirm-row">
+              <button id="confirm-btn" class="btn primary hidden" type="button">
+                确认草稿并提交客服审核
+              </button>
+              <span id="confirm-hint" class="hint"></span>
+            </div>
+          </section>
+
+          <section class="panel trace-panel">
+            <div class="section-head">
+              <div>
+                <h2>执行轨迹</h2>
+                <p class="section-subtitle">SSE 事件、工具与重试</p>
+              </div>
+              <button id="clear-trace-btn" class="btn ghost" type="button">清空</button>
+            </div>
+            <div id="trace-list" class="trace-list"></div>
+          </section>
+        </aside>
+      </div>
+
+      <section class="panel review-panel">
+        <div class="section-head">
+          <div>
+            <h2>客服审核队列</h2>
+            <p class="section-subtitle">
+              按自己看到的草稿 revision 审核，重复审核会被版本校验拦住。
+            </p>
+          </div>
+          <button id="refresh-queue-btn" class="btn secondary" type="button">刷新队列</button>
+        </div>
+        <div id="review-list" class="review-list"></div>
+      </section>
+    </div>
+    <noscript>这个演示页需要启用 JavaScript。</noscript>
+    <script src="./app.js"></script>
+  </body>
+</html>

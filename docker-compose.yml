@@ -1,48 +1,54 @@
+name: after-sales-agent
+
 services:
   mysql:
-    image: mysql:8.4
+    image: mysql:8.0
+    container_name: after-sales-mysql
+    restart: unless-stopped
     environment:
+      MYSQL_ROOT_PASSWORD: after_sales_root
       MYSQL_DATABASE: after_sales
-      MYSQL_USER: sales
-      MYSQL_PASSWORD: sales
-      MYSQL_ROOT_PASSWORD: root
+      MYSQL_USER: after_sales
+      MYSQL_PASSWORD: after_sales
+      TZ: Asia/Shanghai
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
-    ports:
-      - "3306:3306"
-    volumes:
-      - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-psales"]
+      test:
+        - CMD-SHELL
+        - mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine
+    container_name: after-sales-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test:
+        - CMD
+        - redis-cli
+        - ping
       interval: 5s
       timeout: 3s
       retries: 20
 
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  app:
-    build: .
-    environment:
-      SALES_DATABASE_URL: mysql+pymysql://sales:sales@mysql:3306/after_sales?charset=utf8mb4
-      SALES_REDIS_URL: redis://redis:6379/0
-      SALES_AGENT_BACKEND: rules
-      SALES_TOKENS: ${SALES_TOKENS:-demo-token=demo:customer,other-token=other:customer,reviewer-token=reviewer:reviewer}
-    ports:
-      - "8000:8000"
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
 volumes:
   mysql_data:
+  redis_data:

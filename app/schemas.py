@@ -12,107 +12,48 @@ class StrictModel(BaseModel):
 
 class ApplicationCreate(StrictModel):
     order_id: str = Field(min_length=1, max_length=64)
-    message: str = Field(min_length=1, max_length=4000)
-    condition: Literal["已拆封", "未拆封"] | None = Field(
-        default=None, description="可选：用户已明确告知的拆封状态"
-    )
-    evidence: str | None = Field(
-        default=None,
-        pattern=r"^[A-Za-z0-9_-]{1,64}$",
-        description="可选：视频/凭证编号，非 URL",
-    )
 
 
-class MessageCreate(StrictModel):
-    message: str = Field(min_length=1, max_length=4000)
-    condition: Literal["已拆封", "未拆封"] | None = None
-    evidence: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+class ProposalRequest(StrictModel):
+    base_revision: int = Field(ge=0)
+    base_status: str = Field(min_length=1, max_length=32)
+    intent: Literal["return", "exchange", "unknown"] | None = None
+    field_updates: dict[str, str] = Field(default_factory=dict)
+    clear_fields: list[str] = Field(default_factory=list)
+    buyer_message: str | None = Field(default=None, max_length=4000)
 
 
 class ConfirmRequest(StrictModel):
-    revision: int = Field(ge=1)
+    revision: int = Field(ge=0)
 
 
 class ReviewRequest(StrictModel):
-    revision: int = Field(ge=1)
+    revision: int = Field(ge=0)
     decision: Literal["approve", "reject"]
     note: str | None = Field(default=None, max_length=1000)
 
 
-class MemoryCreate(StrictModel):
-    """A user-confirmed long-term memory item."""
-
-    key: str = Field(
-        min_length=2,
-        max_length=48,
-        pattern=r"^[a-z][a-z0-9_]{1,47}$",
-        description="稳定键名，如 shipping_address / preferred_return_address",
-    )
-    value: str = Field(min_length=1, max_length=1000)
-    source_application_id: str | None = Field(default=None, max_length=64)
+class TurnMessageRequest(StrictModel):
+    message: str = Field(min_length=1, max_length=4000)
 
 
-class MemoryUpdate(StrictModel):
-    value: str = Field(min_length=1, max_length=1000)
-    expected_version: int = Field(ge=1)
-
-
-class MemoryView(BaseModel):
-    id: int
-    key: str
-    value: str
-    version: int
-    source: str
-    source_application_id: str | None = None
-    confirmed_at: datetime | None = None
-    updated_at: datetime
-
-
-class AgentDecision(StrictModel):
-    """Structured output requested from the agent backend.
-
-    ``extra='forbid'`` is deliberate: the model cannot smuggle a ``user_id``
-    or ``thread_id`` into a tool/application decision.
-    """
-
-    intent: Literal["return", "exchange", "unknown"] = "unknown"
-    condition: Literal["已拆封", "未拆封"] | None = None
-    fault: str | None = Field(default=None, max_length=1000)
-    evidence: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
-
-
-class MessageView(BaseModel):
-    id: int
+class MeView(BaseModel):
+    user_id: str
     role: str
-    content: str
-    created_at: datetime
 
 
-class TicketView(BaseModel):
-    id: str
-    application_id: str
-    status: str
-    created_at: datetime
+class HealthView(BaseModel):
+    status: Literal["ok"] = "ok"
+    service: str
+    phase: str
+    database: str
+    model_in_flight: int = 0
+    model_queued: int = 0
+    model_max_concurrency: int = 0
+    model_max_queue: int = 0
 
 
-class ApplicationView(BaseModel):
-    id: str
-    order_id: str
-    thread_id: str
-    status: str
-    skill: str | None = None
-    fields: dict[str, Any] = Field(default_factory=dict)
-    missing_fields: list[str] = Field(default_factory=list)
-    reply: str = ""
-    revision: int = 0
-    draft: dict[str, Any] | None = None
-    ticket: TicketView | None = None
-    created_at: datetime
-    updated_at: datetime
-    messages: list[MessageView] = Field(default_factory=list)
-
-
-class OrderView(BaseModel):
+class OrderSnapshot(BaseModel):
     order_id: str
     item_name: str
     category: str
@@ -120,28 +61,77 @@ class OrderView(BaseModel):
     delivered_at: date
 
 
-class MeView(BaseModel):
+class OpenApplicationRef(BaseModel):
+    id: str
+    status: str
+    active_skill: str | None
+
+
+class OrderView(OrderSnapshot):
+    open_application: OpenApplicationRef | None = None
+
+
+class EvidenceView(BaseModel):
+    evidence_id: str
     user_id: str
-    role: str
-    memory: dict[str, str] = Field(default_factory=dict)
-    open_applications: list[str] = Field(default_factory=list)
+    application_id: str
+    kind: str
+    filename: str
+    content_type: str | None
+    size: int
+    sha256: str
+    status: str
+    created_at: datetime
+
+
+class TicketView(BaseModel):
+    id: str
+    application_id: str
+    status: str
+    snapshot: dict[str, Any]
+    created_at: datetime
+
+
+class ApplicationView(BaseModel):
+    id: str
+    user_id: str
+    order: OrderSnapshot
+    status: str
+    active_skill: str | None
+    revision: int
+    confirmed_revision: int | None
+    reviewed_revision: int | None
+    fields: dict[str, str]
+    missing_fields: list[str]
+    draft: dict[str, Any] | None
+    policy_sources: list[dict[str, Any]]
+    risk_flags: list[str]
+    evidence: list[EvidenceView]
+    ticket_id: str | None
+    in_progress: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class ReviewResult(BaseModel):
+    application: ApplicationView
+    ticket: TicketView | None = None
 
 
 class AuditView(BaseModel):
     id: int
     action: str
-    status: str
-    application_id: str | None = None
-    thread_id: str | None = None
-    turn_id: str | None = None
-    user_id: str
-    detail: dict[str, Any] = Field(default_factory=dict)
-    duration_ms: int | None = None
+    actor_id: str
+    actor_role: str
+    revision: int | None
+    detail: dict[str, Any]
     created_at: datetime
 
 
-class HealthView(BaseModel):
-    status: Literal["ok"] = "ok"
-    database: str
-    agent_backend: str
-    redis: str
+class MessageView(BaseModel):
+    id: int
+    conversation_id: str
+    turn_id: str
+    role: str
+    content: str
+    created_at: datetime

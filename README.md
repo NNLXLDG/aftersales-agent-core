@@ -1,217 +1,154 @@
 # after-sales-agent
 
-多用户电商售后工单 Agent：**FastAPI 网关 + Codex app-server (thread/turn/item) + 渐进式 SKILL.md + MySQL/Redis**。
+`Python 3.11` · `FastAPI` · `Codex app-server` · `MySQL 8` · `Redis 7` · `Docker Compose`
 
-> 详细的功能与实现说明见 [docs/功能说明.md](docs/功能说明.md)。
+**多租户电商售后 Agent 后端**：双路径分流——订单卡片直查不调用模型，复杂售后对话交给只读 Codex Agent 输出提案；最终状态由服务端确定性状态机校验并提交。模型提供方不写死，默认示例为 DeepSeek，可替换为任何兼容 Codex Responses API 的提供方。
 
-项目从零重建，移除了旧的 LangGraph / LangChain / Chroma 实现。Agent 的规划仍交给 Codex；网关只保留权限、状态、规则与审计。
+<p align="center">
+  <a href="docs/screenshots/phase4-demo.png"><img src="docs/screenshots/phase4-demo.png" alt="演示页：订单卡片、真实对话与客服审核队列" width="49%" /></a>
+  <a href="docs/screenshots/phase4-demo-workflow.png"><img src="docs/screenshots/phase4-demo-workflow.png" alt="演示页：确认、审核建单与 SSE 对话" width="49%" /></a>
+</p>
 
-## 核心特性
+> 截图来自 Docker Compose 启动的 MySQL 8.0.46 + Redis 7.4.12 环境。
 
-- **鉴权与租户隔离**：Bearer Token → `user_id` 固定在服务端。订单、申请、记忆、thread、写入操作都按 `user_id` 过滤；另一个用户猜测 `application_id` 时返回 404。
-- **Codex app-server 接入**：每个 `user_id` 有独立的 `workspace/` 与 `codex_home/`，启动 app-server 时设置 `CODEX_HOME`，同一用户的后续轮次走 `thread/resume`。网关消费 `thread/turn/item` 通知，并通过 SSE 转发 `turn.started` / `delta` / `done`。
-- **用户长期记忆**：`memory_entries` 按 `user_id` 分区，每条有 `key`、`value`、`version`、`source`；用户通过 `/api/v1/memories` 显式创建、修改、删除，修改/删除要求当前版本，CAS 失败返回 409。每轮只把当前用户的记忆放进 prompt，模型没有写记忆的工具。
-- **渐进式 Skill 加载**：`skills/<场景>/SKILL.md` 的 frontmatter 包含 name、description、triggers 与 required。启动时只注入目录摘要，命中后由网关加载该场景正文。
-- **条款原文、无向量检索**：`knowledge/policies.json` 按品类、意图、生效日期精确筛选，返回条款原文。没有 embedding / vector store。
-- **工具白名单**：只有 `query_order`、`read_policy`、`create_ticket`。参数模型 `extra="forbid"`，任何 `user_id` / `thread_id` 覆盖尝试都会以 `context_override_denied` 拒绝。`user_id` 只来自 `ToolContext`。
-- **修订与审核状态机**：草稿内容变化 → `revision += 1`；用户确认的版本必须等于当前 revision；旧 revision 的确认或审核返回 409 `stale_revision`。客服批准后才建单，`tickets.application_id` 有唯一约束。
-- **Redis 串行化与限流**：同一 `thread_id` 的 message / confirm / review 共用一把 `SET NX EX` 分布式锁，锁在长 turn 中自动续期；用户维度固定窗口限流。默认不配 Redis 时用进程内实现，方便本地单进程演示。
-- **重试与降级**：Codex 调用失败/超时/结构不合法时，失败尝试会记录审计；有限重试后可选降级到确定性规则后端。默认 1 次重试，整轮另有 240 秒硬超时。
-- **回归评测**：`evals/cases.jsonl` 覆盖误触发、缺字段追问、越权上下文输入等场景；`python -m app.evaluation` 输出准确率、缺字段准确率、P95 等指标。
+> **文档**：[业务逻辑与规则](docs/业务逻辑.md) · [技术实现方案与实现记录](docs/技术实现方案.md)
 
-## 状态机
-
-```
-（首次消息）→ collecting
-                 │ 所有 required 字段齐全，生成草稿
-                 ▼
-         awaiting_confirmation  ← 补件 / 修改、revision + 1
-                 │ 用户 confirm(revision)
-                 ▼
-           pending_review
-             │             │
-     客服 approve     客服 reject
-             ▼             ▼
-          approved       rejected
-             │
-       建 Ticket（application_id UNIQUE）
-```
-
-没有有效条款时进入 `escalated`，不自动生成可提交草稿。已办结（approved / rejected）申请不能继续发消息。
-
-## 流程图
+## 架构与状态机
 
 ```mermaid
-sequenceDiagram
-    participant U as 用户
-    participant G as FastAPI 网关
-    participant R as Redis
-    participant D as MySQL
-    participant C as Codex app-server
-    U->>G: POST /api/v1/applications (Bearer token)
-    G->>G: token → user_id；校验订单归属
-    G->>R: SET lock:turn:{thread_id} NX EX
-    G->>D: 读 application / thread / order / memory
-    G->>G: 仅注入 Skill 摘要；命中后加载正文
-    G->>C: thread/start 或 thread/resume → turn/start
-    C-->>G: thread / turn / item 通知
-    G->>G: 用 Pydantic 校验 AgentDecision；工具白名单
-    G->>D: fields / draft / revision / audit
-    G-->>U: SSE turn.started → delta → done
-    U->>G: confirm(revision)
-    G->>D: status = pending_review
-    Note over G,D: 客服审核 approve(revision) 后 INSERT ticket
+flowchart LR
+    DB[("MySQL 8<br/>申请 / 版本 / 工单 / 幂等 / 审计")]
+    REDIS[("Redis 7<br/>申请锁 / 用户限流")]
+
+    subgraph PATH_A ["路径 A · 订单卡片直查"]
+        direction LR
+        CARD["订单卡片"] --> AUTH_A["鉴权 + 订单归属"] --> ORDERS["OrderReadService"] --> DB
+    end
+
+    subgraph PATH_B ["路径 B · 售后对话（校验提交后输出 SSE）"]
+        direction LR
+        PAGE["演示页 / API 调用方"] --> AUTH_B["鉴权 + 租户校验"] --> LOCK["申请锁<br/>owner_token"] --> LIMIT["用户级限流<br/>固定窗口"] --> GATE["模型并发队列<br/>信号量 + 有界等待"] --> ORCH["AgentTurnOrchestrator"]
+        ORCH -->|"prompt"| CODEX["Codex app-server"]
+        CODEX -->|"AgentTurnProposal"| ORCH
+        CODEX -->|"模型推理"| MODEL["模型提供方<br/>Codex custom provider（可配置）"]
+        CODEX -->|"只读工具调用"| TOOLS["4 个只读工具"]
+        TOOLS -->|"只读结果"| CODEX
+        ORCH -->|"校验、CAS 提交"| STATE["服务端确定性状态机"]
+        STATE --> DB
+        ORCH -->|"提交后 SSE"| PAGE
+    end
+
+    LOCK -.-> REDIS
+    LIMIT -.-> REDIS
 ```
 
-## 目录
+### 状态机
 
-```
-app/
-  main.py         FastAPI 路由、SSE、异常处理
-  auth.py         Bearer Token → Principal
-  config.py       SALES_* 环境配置
-  models.py       MySQL/SQLite 模型：orders, threads, applications, tickets, messages, memory, audit
-  service.py      业务状态机、修订号、重试降级、审计
-  codex.py        Codex app-server JSON-RPC 客户端（stdio）
-  agent.py        结构化 AgentDecision、规则后端、prompt 构造
-  skills.py       SKILL.md frontmatter 解析与渐进披露
-  policy.py       条款原文精确查询
-  memory.py       用户长期记忆 CRUD 与版本 CAS
-  tools.py        三个白名单工具与服务端上下文
-  gate.py         Redis 锁/限流 + 内存本地实现
-  evaluation.py   离线回归评测
-skills/           return / exchange 的 SKILL.md
-knowledge/        合成订单、长期记忆与条款原文
-evals/cases.jsonl  回归用例
-tests/            26 项 pytest 测试
+```mermaid
+stateDiagram-v2
+    [*] --> collecting
+    collecting --> awaiting_confirmation: 必填字段齐全，生成草稿
+    awaiting_confirmation --> collecting: 清空字段或切换诉求后缺项
+    awaiting_confirmation --> pending_review: 买家确认当前 revision
+    pending_review --> awaiting_confirmation: 审核前修改后仍齐全，旧确认作废
+    pending_review --> collecting: 审核前修改后缺必填
+    pending_review --> approved: 客服批准并建单
+    pending_review --> rejected: 客服驳回
+    collecting --> escalated: 无适用条款 / 高风险
+    awaiting_confirmation --> escalated: 无适用条款 / 高风险
+    pending_review --> escalated: 无适用条款 / 高风险
+    approved --> [*]
+    rejected --> [*]
+    escalated --> [*]
 ```
 
-## 快速开始（本地，无需模型）
+**不变量**：状态只由服务端确定性代码提交；`revision` 乐观锁阻止旧版本确认/审核，`tickets.application_id` 唯一阻止重复建单。
 
-需要 Python 3.11–3.13 和 [uv](https://docs.astral.sh/uv/)。
+## 设计要点
+
+| 关注点 / 痛点 | 机制 | 代码入口 |
+| --- | --- | --- |
+| **安全隔离**：模型越权、读取本地配置或越界写状态 | 服务端注入 `user_id` 与申请上下文；Codex 只暴露 4 个只读动态工具；关闭 Codex 内置 shell、联网搜索、浏览器/电脑操作、应用/插件、Code Mode 等能力；模型 API Key 只经子进程 env 传入 | [`app/auth.py`](app/auth.py)、[`app/agent/tools.py`](app/agent/tools.py)、[`app/agent/codex_runtime.py`](app/agent/codex_runtime.py) |
+| **申请级并发**：同一申请被对话、确认、审核同时修改 | Redis 锁 `SET NX PX` + 随机 owner_token + TTL/3 续期 + Lua 比较释放；提交前检查锁归属；MySQL revision/status CAS 是最终正确性兜底 | [`app/application/turn_lock.py`](app/application/turn_lock.py)、[`app/application/orchestrator.py`](app/application/orchestrator.py) |
+| **幂等与重复建单**：重试请求重复确认、重复审核或重复建单 | `Idempotency-Key` 持久化 processing claim 与首次响应；请求体 SHA-256 防止同键不同请求；条件 UPDATE + `tickets.application_id` 唯一 | [`app/application/idempotency.py`](app/application/idempotency.py)、[`app/application/applications.py`](app/application/applications.py)、[`app/application/reviews.py`](app/application/reviews.py)、[`app/domain/models.py`](app/domain/models.py) |
+| **流式一致性**：回复已发出但状态没提交、或失败后留下半截回复 | 模型输出 `AgentTurnProposal` → 网关校验并 CAS 提交 → 成功后发 `application.updated` → `message.delta`；校验失败只有 `turn.error`，没有半截回复 | [`app/agent/schemas.py`](app/agent/schemas.py)、[`app/application/orchestrator.py`](app/application/orchestrator.py) |
+| **过载保护**：单用户刷接口、模型调用打满资源 | Redis 用户级固定窗口限流（429 + `Retry-After`）；每 worker 模型信号量 + 有界等待队列；订单查单不进入模型队列 | [`app/application/rate_limit.py`](app/application/rate_limit.py)、[`app/application/model_gate.py`](app/application/model_gate.py)、[`app/api/routes.py`](app/api/routes.py) |
+| **长对话事实漂移**：线程或旧上下文携带过期字段 | 每轮调用前重读 MySQL 最新申请快照；Codex thread 仅提供对话连续性；`thread/resume` 失败自动新建线程并从业务状态重建 | [`app/application/conversations.py`](app/application/conversations.py)、[`app/agent/prompt.py`](app/agent/prompt.py)、[`app/application/orchestrator.py`](app/application/orchestrator.py) |
+
+只读工具：`get_order_context`、`list_open_applications`、`load_skill`、`read_policy`。  
+重试策略：限流错误最多 6 次指数退避，超时或结构错误最多快速重试 1 次。
+
+## 测试与压测
+
+| 验证项 | 结果（实测） | 复现入口 |
+| --- | --- | --- |
+| 自动化测试 | **61 passed**：54 项 SQLite + 真实 Redis 7；7 项真实 MySQL 8 集成测试 | 见下方命令 |
+| 双 worker 并发/幂等 E2E | `tickets=1`，`confirm_audits=2`（两个申请各 1 条确认审计），`idempotency_records=3`；Redis 锁跨 worker 生效，并发确认/审核只产生一次业务写入 | [`scripts/e2e_phase3.py`](scripts/e2e_phase3.py) |
+| 真实模型提供方 E2E（DeepSeek 示例） | `final_status=approved`、`messages=6`；首轮调用 `load_skill`、`read_policy`，跨轮恢复线程并切换诉求 | [`scripts/e2e_deepseek.py`](scripts/e2e_deepseek.py) |
+| 订单直查压测 | 2000/2000 成功；**785.4 RPS**；p50 60.72 ms、p95 80.37 ms、p99 90.55 ms | [`scripts/load_test.py`](scripts/load_test.py) |
+| 模型并发 / 超时重试 | 5 个并发回合：4 个 SSE 200 + 1 个 503 `model_queue_full`；2 个排队；4 个发生一次 `timeout` 快速重试并以 `model_timeout` 结束；结束后 `in_flight=0`、`queued=0` | 同上，`--mode all` |
+| 演示页真实浏览器验证 | Chrome + CDP 完整走通“订单 → 对话 → 确认 → 审核建单”；无 JS 运行时错误；截图徽标显示 `mysql` | 见首屏截图 |
 
 ```bash
-cd /Users/xiexukang/Desktop/简历/after-sales-agent
-uv sync
-cp .env.example .env
-
-uv run uvicorn app.main:app --reload --port 8000
-```
-
-默认配置：SQLite、内存锁、确定性规则后端（`SALES_AGENT_BACKEND=rules`）。打开 <http://127.0.0.1:8000/docs> 查看 OpenAPI。
-
-### 一条完整的业务链路
-
-以下 `<APP_ID>` 用上一步返回的 `id` 替换。
-
-```bash
-# 1. 用户发起故障换货；此时只有 Skill 摘要被触发，还缺 evidence
-curl -s -X POST http://127.0.0.1:8000/api/v1/applications \
-  -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
-  -d '{"order_id":"A100","message":"耳机左耳没声音，想换货"}'
-
-# 2. 补件：凭证编号；生成版本 1 的草稿，状态 awaiting_confirmation
-curl -s -X POST http://127.0.0.1:8000/api/v1/applications/<APP_ID>/messages \
-  -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
-  -d '{"message":"视频凭证编号：VID-001"}'
-
-# 3. 用户确认当前版本
-curl -s -X POST http://127.0.0.1:8000/api/v1/applications/<APP_ID>/confirm \
-  -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
-  -d '{"revision":1}'
-
-# 4. 客服审核通过（approve 后才会 INSERT ticket）
-curl -s -X POST http://127.0.0.1:8000/api/v1/applications/<APP_ID>/review \
-  -H 'Authorization: Bearer reviewer-token' -H 'Content-Type: application/json' \
-  -d '{"decision":"approve","revision":1}'
-
-# 5. SSE 流：在已有会话上继续补件
-curl -N -X POST http://127.0.0.1:8000/api/v1/applications/<APP_ID>/messages/stream \
-  -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
-  -d '{"message":"补充说明：左耳完全无声"}'
-```
-
-如果想用脚本走一遍实际的 HTTP 调用（服务需先启动）：
-
-```bash
-# 另开一个终端，保持 uvicorn 运行
-uv run python scripts/http_demo.py
-```
-
-脚本会依次创建申请、补凭证、确认、用 reviewer-token 审核，并打印工单 id。
-
-演示 Token（`.env.example`）：
-
-| Token | user_id | role |
-|---|---|---|
-| `demo-token` | demo | customer |
-| `other-token` | other | customer |
-| `reviewer-token` | reviewer | reviewer |
-
-演示订单：`demo` 拥有 `A100`、`A101`、`A300`；`other` 拥有 `A200`、`A301`。所有身份、订单、地址与条款均为合成数据。
-
-## 测试与回归评测
-
-```bash
+docker compose up -d
 uv run pytest -q
-uv run python -m app.evaluation
+AFTERSALES_TEST_MYSQL_URL='mysql+pymysql://after_sales:after_sales@127.0.0.1:3307/after_sales_test' uv run pytest -q
+uv run python scripts/e2e_phase3.py && uv run python scripts/e2e_deepseek.py && uv run python scripts/load_test.py --mode all
 ```
 
-2026-12-28 本次重建后：`26 passed`；离线评测 14 个用例全部通过。
+## 快速开始
 
-评测只针对**确定性规则后端**的意图路由与缺字段追问，不能冒充真实 Codex 的线上指标。简历里的 `[X]` 占位符应在实际跑过 Codex 回归与压测后再填。评测明细在 `evals/cases.jsonl`；把失败样例补进去后重新运行即可得到新的指标。
-
-## 使用真实的 Codex app-server
+需要 Python 3.11–3.13、[uv](https://docs.astral.sh/uv/)、Docker、Codex CLI，以及一个 Responses 兼容模型提供方的 API Key。
 
 ```bash
-export SALES_AGENT_BACKEND=codex
-# 找到你的 codex 可执行文件，例如 ChatGPT.app 里带的 CLI：
-# 如果 PATH 中没有 codex，macOS 上会自动尝试 ChatGPT.app 里带的 CLI；
-# 也可以显式指定 SALES_CODEX_BIN=/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex
-uv run uvicorn app.main:app --port 8000
+docker compose up -d
+cp .env.example .env   # 填模型 API Key（默认示例 DeepSeek；提供方与其余参数见 .env.example）
+uv sync && uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-每次用户 turn 会为该用户启动独立的：
+- 演示页：<http://127.0.0.1:8000/demo/>
+- API 文档：<http://127.0.0.1:8000/docs>
+- 健康检查：<http://127.0.0.1:8000/api/v1/health>
 
+演示 token：买家 `demo-buyer-token`，客服 `reviewer-token`。
+
+## 项目结构
+
+```text
+.
+├── app/
+│   ├── agent/               # Codex app-server 接入、prompt、只读工具、proposal schema
+│   ├── api/                 # REST、SSE、健康检查
+│   ├── application/         # 状态机、编排、申请锁、幂等、限流、模型队列
+│   ├── domain/              # 领域模型、状态、Skill、条款、风险
+│   ├── infra/               # 凭证存储、种子数据
+│   ├── web/                 # 零构建演示页（HTML/CSS/JS）
+│   ├── auth.py              # Token → Principal，角色与租户校验
+│   ├── config.py            # pydantic-settings 配置与模型提供方解析
+│   ├── db.py                # MySQL/SQLite 引擎与建表锁
+│   ├── factory.py           # 应用装配、静态资源与生命周期
+│   └── main.py              # FastAPI 入口
+├── docs/                    # 业务逻辑、技术方案、演示截图
+├── docker/                  # MySQL 初始化脚本
+├── knowledge/               # policies.json、seed.json
+├── scripts/                 # 并发/模型 E2E、压测
+├── skills/                  # main / return / exchange SKILL.md
+├── tests/                   # pytest 回归与 MySQL 集成测试
+├── docker-compose.yml       # MySQL 8 + Redis 7
+├── pyproject.toml
+└── .env.example
 ```
-data/users/<user_id>/codex_home/    # CODEX_HOME
-data/users/<user_id>/workspace/     # cwd
-```
 
-`thread/start` 请求带 `sandbox: "read-only"` 与 `approvalPolicy: "never"`；后续再次发消息会调用 `thread/resume`，返回的 thread id 必须等于数据库中的记录，否则拒绝。`skills/` 的 `return` / `exchange` 会复制到每个 `codex_home/skills` 内（不共享可写目录）；每用户的状态与工作区独立。Codex 自己写入的 `.system` Skill 也只会落在该用户的目录中。
+## 已知限制与路线图
 
-**登录状态**：每个 `CODEX_HOME` 需要自己可用的 Codex 登录/认证；本项目不会默认复制 `~/.codex/auth.json` 到各用户目录。生产请为每个用户配置独立认证或走统一认证代理；本机单账号演示可以按 Codex 要求自行准备该目录的认证。
+### 工程权衡
 
-Codex 输出要求是严格的 JSON（`intent` / `condition` / `fault` / `evidence`）。`AgentDecision` 的 `extra="forbid"` 会把带额外上下文键的响应判为无效；前端 SSE 中 `thread` 是 app-server 返回的 thread id，`delta` 是 `item/agentMessage/delta` 的文本增量。
+- **模型并发队列按 worker 隔离**：信号量与等待队列是每 worker 进程内全局，多 worker 不合并；申请锁和用户限流通过 Redis 跨 worker 生效，模型队列后续可演进为跨 worker 的 Redis 分布式信号量。
+- **先提交再流式输出**：`message.delta` 是校验并 CAS 提交后的已校验文本，不是模型 token 的实时透传；用首字延迟换状态一致性，避免“回复说办好了但状态没变”或半截失败回复。
+- **生产级隔离尚未完成**：Codex 当前与网关运行在同一操作系统用户下；生产部署仍需独立进程用户/容器、出站网络白名单、密钥托管和集中审计。
 
-## MySQL + Redis
+### 路线图
 
-本地已安装 MySQL/Redis 时可直接用 URL 切换：
-
-```bash
-export SALES_DATABASE_URL='mysql+pymysql://sales:sales@127.0.0.1:3306/after_sales?charset=utf8mb4'
-export SALES_REDIS_URL='redis://127.0.0.1:6379/0'
-```
-
-也可以先启动仓库里的依赖服务：
-
-```bash
-docker compose up -d mysql redis
-```
-
-`docker compose` 的 MySQL 会创建数据库 `after_sales`，用户 `sales` / 密码 `sales`（仅本地开发）。生产请替换密码，使用 secret 管理，并在多 worker 部署时启用 Redis 锁与限流。
-
-## 关键安全不变量
-
-1. 业务对象归属不在请求体中解析；`user_id` 只来自 Bearer token 解析出的 `Principal`，`thread_id` 只来自数据库里的 thread 记录。
-2. `query_order` 在 SQL 层按 `ctx.user_id` 过滤；另一个租户的订单与申请统一按不存在处理。
-3. `AgentDecision` 与工具参数都禁用额外字段；出现 `user_id` / `thread_id` 覆盖尝试时返回 `context_override_denied`。
-4. 建单只存在于审核流程中：`create_ticket` 要求 reviewer 角色、`pending_review` 状态与匹配 revision。
-5. 草稿修订会清空 `confirmed_revision`；旧 revision 的确认/审核都会 409。
-6. 审计日志记录 `application.created`、`turn.started`、`turn.retry`、`turn.fallback`、`turn.completed`、`application.confirmed`、`ticket.created` 等动作。
-
-## 本地验证记录
-
-- `uv run pytest -q`：26 passed。
-- `uv run python -m app.evaluation`：14/14 离线用例通过，`trigger_accuracy=1.0`、`missing_field_accuracy=1.0`。
-- 用本机 ChatGPT.app 自带的 `codex-cli 0.180.0-alpha.5.1` 实测通过 `initialize → thread/start → turn/start → turn/completed`，第二轮成功走 `thread/resume → turn/start` 并抽取 `VID-001` 生成草稿。真实测试使用临时 CODEX_HOME，未把登录文件复制进仓库。
+- Redis 分布式模型信号量或集中式模型调度，实现跨 worker 的全局并发上限。
+- 用户级限流从固定窗口演进为滑动窗口/令牌桶，并补充跨 worker 的模型队列指标。
+- 生产部署加固：独立进程用户/容器、出站网络白名单与密钥托管。

@@ -1,66 +1,83 @@
 {
   "documents": [
     {
+      "id": "earphone-2025-return",
+      "category": "耳机",
+      "intent": "return",
+      "source": "耳机售后手册 2025 §1",
+      "effective_from": "2025-01-01",
+      "effective_to": "2025-12-31",
+      "window_days": 7,
+      "text": "旧版：签收七天内、包装完好的耳机可申请无理由退货；已拆封需客服另行复核。"
+    },
+    {
       "id": "earphone-2025-exchange",
       "category": "耳机",
       "intent": "exchange",
       "source": "耳机售后手册 2025 §2",
       "effective_from": "2025-01-01",
       "effective_to": "2025-12-31",
-      "text": "旧版：耳机出现故障需提供照片，交客服核实。"
+      "window_days": null,
+      "text": "旧版：耳机无声、杂音或断连可申请故障换货，需提交故障描述及视频凭证编号。"
     },
     {
-      "id": "earphone-2026-return-1",
+      "id": "keyboard-2025-return",
+      "category": "键盘",
+      "intent": "return",
+      "source": "键盘售后手册 2025 §1",
+      "effective_from": "2025-01-01",
+      "effective_to": "2025-12-31",
+      "window_days": 7,
+      "text": "旧版：签收七天内、包装完好且配件齐全的键盘可申请无理由退货。"
+    },
+    {
+      "id": "keyboard-2025-exchange",
+      "category": "键盘",
+      "intent": "exchange",
+      "source": "键盘售后手册 2025 §2",
+      "effective_from": "2025-01-01",
+      "effective_to": "2025-12-31",
+      "window_days": null,
+      "text": "旧版：键盘按键失灵、重复触发或连接中断可申请故障换货，需提交故障描述及视频凭证编号。"
+    },
+    {
+      "id": "earphone-2026-return",
       "category": "耳机",
       "intent": "return",
       "source": "耳机售后手册 2026 §1",
       "effective_from": "2026-01-01",
       "effective_to": "2026-12-31",
+      "window_days": 7,
       "text": "无理由退货：签收七天内、包装完好的耳机可申请退货；已拆封的商品需客服另行复核。"
     },
     {
-      "id": "earphone-2026-exchange-2",
+      "id": "earphone-2026-exchange",
       "category": "耳机",
       "intent": "exchange",
       "source": "耳机售后手册 2026 §2",
       "effective_from": "2026-01-01",
       "effective_to": "2026-12-31",
+      "window_days": null,
       "text": "耳机无声、杂音或断连可申请故障换货，需提交故障描述及视频凭证，不因拆封直接拒绝。"
     },
     {
-      "id": "earphone-2026-exchange-3",
-      "category": "耳机",
-      "intent": "exchange",
-      "source": "耳机售后手册 2026 §3",
-      "effective_from": "2026-01-01",
-      "effective_to": "2026-12-31",
-      "text": "充电盒故障、耳机无法充电时，换货申请应附充电指示灯视频及故障描述。"
-    },
-    {
-      "id": "earphone-2026-return-4",
-      "category": "耳机",
-      "intent": "return",
-      "source": "耳机售后手册 2026 §4",
-      "effective_from": "2026-01-01",
-      "effective_to": "2026-12-31",
-      "text": "买错颜色或型号申请退货时，请保留原包装与配件，并说明是否拆封。"
-    },
-    {
-      "id": "keyboard-2026-return-1",
+      "id": "keyboard-2026-return",
       "category": "键盘",
       "intent": "return",
       "source": "键盘售后手册 2026 §1",
       "effective_from": "2026-01-01",
       "effective_to": "2026-12-31",
+      "window_days": 7,
       "text": "无理由退货：签收七天内、包装完好且配件齐全的键盘可申请退货；已拆封的商品需客服另行复核。"
     },
     {
-      "id": "keyboard-2026-exchange-2",
+      "id": "keyboard-2026-exchange",
       "category": "键盘",
       "intent": "exchange",
       "source": "键盘售后手册 2026 §2",
       "effective_from": "2026-01-01",
       "effective_to": "2026-12-31",
+      "window_days": null,
       "text": "键盘按键失灵、重复触发或连接中断可申请故障换货，需提交故障描述及视频凭证编号。"
     }
   ]
