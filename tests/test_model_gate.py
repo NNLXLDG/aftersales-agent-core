@@ -87,7 +87,6 @@ def test_queued_turn_is_rejected_when_model_queue_is_full_and_lock_is_released(t
         redis_url=TEST_REDIS_URL,
         model_max_concurrency=1,
         model_max_queue=0,
-        rate_limit_model_turns=10,
     )
     application = create_app(settings)
     principal = Principal(user_id="demo", role="customer")
@@ -104,7 +103,7 @@ def test_queued_turn_is_rejected_when_model_queue_is_full_and_lock_is_released(t
             holder = await services.model_gate.reserve()
             try:
                 with pytest.raises(AppError) as exc:
-                    await services.agent.acquire_turn(principal, view.id)
+                    await services.agent.acquire_turn_lease(principal, view.id)
                 assert exc.value.code == "model_queue_full"
                 assert not await services.locks.is_locked(view.id)
             finally:

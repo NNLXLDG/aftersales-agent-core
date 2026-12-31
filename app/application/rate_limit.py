@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
-import time
+from dataclasses import dataclass
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -11,51 +11,132 @@ from app.errors import AppError
 
 logger = logging.getLogger(__name__)
 
-_FIXED_WINDOW_LUA = """
-local current = redis.call("INCR", KEYS[1])
-if current == 1 then
-  redis.call("PEXPIRE", KEYS[1], ARGV[1])
+# The whole refill, comparison and debit runs inside Redis. Redis TIME is used
+# instead of a worker clock so every worker observes the same bucket state.
+_TOKEN_BUCKET_LUA = """
+local rate = tonumber(ARGV[1])
+local burst = tonumber(ARGV[2])
+local max_soft_wait_ms = tonumber(ARGV[3])
+
+local time = redis.call("TIME")
+local now_ms = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+local state = redis.call("HMGET", KEYS[1], "tokens", "last_refill_ms")
+local tokens = tonumber(state[1])
+local last_refill_ms = tonumber(state[2])
+
+if tokens == nil or last_refill_ms == nil then
+  tokens = burst
+  last_refill_ms = now_ms
+else
+  local elapsed_ms = now_ms - last_refill_ms
+  if elapsed_ms > 0 then
+    tokens = math.min(burst, tokens + (elapsed_ms / 1000.0) * rate)
+  end
+  last_refill_ms = now_ms
 end
-local ttl = redis.call("PTTL", KEYS[1])
-return {current, ttl}
+
+local allowed = 0
+local wait_ms = 0
+local retry_after_ms = 0
+
+if tokens >= 1.0 then
+  tokens = tokens - 1.0
+  allowed = 1
+else
+  local needed_ms = math.ceil(((1.0 - tokens) / rate) * 1000.0)
+  if needed_ms <= max_soft_wait_ms then
+    -- Reserve the slot now, even if the bucket has to go negative. This
+    -- prevents a burst of callers seeing the same near-empty bucket and all
+    -- deciding that they can wait for the same future token.
+    tokens = tokens - 1.0
+    allowed = 1
+    wait_ms = needed_ms
+  else
+    retry_after_ms = needed_ms
+  end
+end
+
+redis.call(
+  "HSET", KEYS[1],
+  "tokens", tostring(tokens),
+  "last_refill_ms", tostring(last_refill_ms)
+)
+-- Keep the bucket until it can refill completely, plus room for a reserved
+-- soft wait. The extra minute avoids expiring an idle key immediately before
+-- its next request.
+local refill_ms = math.ceil(math.max(0, burst - tokens) / rate * 1000.0)
+local ttl_ms = math.max(60000, refill_ms + max_soft_wait_ms + 60000)
+redis.call("PEXPIRE", KEYS[1], ttl_ms)
+return {allowed, wait_ms, retry_after_ms, tostring(tokens)}
 """
 
 
-class UserRateLimiter:
-    """Per-user fixed-window rate limiting backed by Redis.
+@dataclass(frozen=True, slots=True)
+class RateLimitDecision:
+    """The result of one token-bucket reservation.
 
-    The window key includes the operation scope and buyer user_id, so one
-    buyer cannot affect another buyer's quota. Creating applications and
-    starting model turns have separate budgets.
+    ``allowed`` is True for both immediate and soft-wait reservations. A
+    soft-wait reservation has already debited a token and must wait
+    ``wait_ms`` before using the reserved slot.
+    """
+
+    allowed: bool
+    wait_ms: int = 0
+    retry_after_ms: int = 0
+
+
+class UserRateLimiter:
+    """Per-user token-bucket rate limiting backed by Redis.
+
+    Each scope has its own bucket: ``create`` and ``model_turn`` do not share
+    capacity. A bucket starts full (``burst`` tokens) and refills at ``rate``
+    tokens per second. A request normally consumes one token. When fewer than
+    one token is available but the wait for the next token is within
+    ``max_soft_wait_ms``, the slot is reserved by debiting a token anyway,
+    leaving the bucket at a negative value until the caller's wait refills it.
+
+    This limits per-user bursts without rejecting a briefly over-rate request
+    immediately. Requests that would need a wait beyond the soft-wait limit are
+    rejected without debiting a token and receive ``retry_after_ms``.
     """
 
     def __init__(
         self,
         client: Redis,
         *,
-        window_seconds: int = 60,
-        create_limit: int = 20,
-        model_limit: int = 20,
+        rate: float = 20 / 60,
+        burst: int = 20,
+        max_soft_wait_ms: int = 3000,
         key_prefix: str = "rate:user:",
     ) -> None:
-        if window_seconds <= 0:
-            raise ValueError("window_seconds must be positive")
-        if create_limit <= 0 or model_limit <= 0:
-            raise ValueError("rate limits must be positive")
+        if rate <= 0:
+            raise ValueError("rate must be positive")
+        if burst <= 0:
+            raise ValueError("burst must be positive")
+        if max_soft_wait_ms < 0:
+            raise ValueError("max_soft_wait_ms must not be negative")
         self.client = client
-        self.window_seconds = window_seconds
-        self.create_limit = create_limit
-        self.model_limit = model_limit
+        self.rate = rate
+        self.burst = burst
+        self.max_soft_wait_ms = max_soft_wait_ms
         self.key_prefix = key_prefix
-        self._script = client.register_script(_FIXED_WINDOW_LUA)
+        self._script = client.register_script(_TOKEN_BUCKET_LUA)
 
-    async def _consume(self, scope: str, user_id: str, limit: int) -> None:
-        bucket = int(time.time()) // self.window_seconds
-        key = f"{self.key_prefix}{scope}:{user_id}:{bucket}"
+    def key_for(self, scope: str, user_id: str) -> str:
+        return f"{self.key_prefix}{scope}:{user_id}"
+
+    async def _consume(
+        self,
+        scope: str,
+        user_id: str,
+        *,
+        max_soft_wait_ms: int,
+    ) -> RateLimitDecision:
+        key = self.key_for(scope, user_id)
         try:
             result = await self._script(
                 keys=[key],
-                args=[str(self.window_seconds * 1000)],
+                args=[str(self.rate), str(self.burst), str(max_soft_wait_ms)],
             )
         except RedisError as exc:
             logger.warning("user rate limit check failed", exc_info=True)
@@ -65,21 +146,34 @@ class UserRateLimiter:
                 "限流服务暂时不可用，请稍后重试",
                 retryable=True,
             ) from exc
-        count = int(result[0])
-        ttl_ms = max(0, int(result[1]))
-        if count > limit:
-            retry_after = max(1, math.ceil(ttl_ms / 1000))
+
+        decision = RateLimitDecision(
+            allowed=bool(int(result[0])),
+            wait_ms=max(0, int(result[1])),
+            retry_after_ms=max(0, int(result[2])),
+        )
+        if not decision.allowed:
+            retry_after_ms = max(1, decision.retry_after_ms)
             raise AppError(
                 429,
                 "user_rate_limited",
                 "操作过于频繁，请稍后重试",
                 scope=scope,
-                limit=limit,
-                retry_after_seconds=retry_after,
+                retry_after_ms=retry_after_ms,
+                retry_after_seconds=max(1, math.ceil(retry_after_ms / 1000)),
             )
+        return decision
 
     async def check_create(self, user_id: str) -> None:
-        await self._consume("create", user_id, self.create_limit)
+        """Apply the create budget with no waiting (fast-fail for a 429)."""
 
-    async def check_model_turn(self, user_id: str) -> None:
-        await self._consume("model_turn", user_id, self.model_limit)
+        await self._consume("create", user_id, max_soft_wait_ms=0)
+
+    async def reserve_model_turn(self, user_id: str) -> RateLimitDecision:
+        """Reserve a model-turn slot, allowing only the configured soft wait."""
+
+        return await self._consume(
+            "model_turn",
+            user_id,
+            max_soft_wait_ms=self.max_soft_wait_ms,
+        )

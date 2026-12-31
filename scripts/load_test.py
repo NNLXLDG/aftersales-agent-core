@@ -355,8 +355,9 @@ async def _run(args: argparse.Namespace, *, mysql_url: str, redis_url: str) -> i
                 "AFTERSALES_MODEL_MAX_CONCURRENCY": "2",
                 "AFTERSALES_MODEL_MAX_QUEUE": "2",
                 "AFTERSALES_MODEL_QUEUE_TIMEOUT_SECONDS": "30",
-                "AFTERSALES_RATE_LIMIT_CREATE_REQUESTS": "1000",
-                "AFTERSALES_RATE_LIMIT_MODEL_TURNS": "1000",
+                "AFTERSALES_RATE_LIMIT_RATE_PER_SECOND": "1000",
+                "AFTERSALES_RATE_LIMIT_BURST": "1000",
+                "AFTERSALES_RATE_LIMIT_MAX_SOFT_WAIT_MS": "0",
             }
         )
         log_handle = log_path.open("wb")

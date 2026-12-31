@@ -684,6 +684,10 @@
             `模型并发已满：排队第 ${data.queue_position} 位（并发上限 ${data.max_concurrent}）`,
             "queue",
           );
+        } else if (data.stage === "rate_limit_waiting") {
+          const waitMs = Number(data.wait_ms || 0);
+          setTurnStatus(`等待配额 · ${Math.max(1, Math.ceil(waitMs / 1000))}s`, "queue");
+          addTrace(`用户级令牌桶柔性等待 ${waitMs} ms 后继续`, "queue");
         } else if (data.stage === "loading_context") {
           setTurnStatus("加载上下文", "thinking");
           addTrace("加载 Skill 与最新申请快照", "");

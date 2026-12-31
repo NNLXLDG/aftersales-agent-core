@@ -18,7 +18,7 @@
 ```mermaid
 flowchart LR
     DB[("MySQL 8<br/>申请 / 版本 / 工单 / 幂等 / 审计")]
-    REDIS[("Redis 7<br/>申请锁 / 用户限流")]
+    REDIS[("Redis 7<br/>申请锁 / 令牌桶")]
 
     subgraph PATH_A ["路径 A · 订单卡片直查"]
         direction LR
@@ -27,7 +27,7 @@ flowchart LR
 
     subgraph PATH_B ["路径 B · 售后对话（校验提交后输出 SSE）"]
         direction LR
-        PAGE["演示页 / API 调用方"] --> AUTH_B["鉴权 + 租户校验"] --> LOCK["申请锁<br/>owner_token"] --> LIMIT["用户级限流<br/>固定窗口"] --> GATE["模型并发队列<br/>信号量 + 有界等待"] --> ORCH["AgentTurnOrchestrator"]
+        PAGE["演示页 / API 调用方"] --> AUTH_B["鉴权 + 租户校验"] --> LIMIT["用户级令牌桶<br/>锁前限流"] --> LOCK["申请锁<br/>owner_token"] --> GATE["模型并发队列<br/>信号量 + 有界等待"] --> ORCH["AgentTurnOrchestrator"]
         ORCH -->|"prompt"| CODEX["Codex app-server"]
         CODEX -->|"AgentTurnProposal"| ORCH
         CODEX -->|"模型推理"| MODEL["模型提供方<br/>Codex custom provider（可配置）"]
@@ -72,7 +72,7 @@ stateDiagram-v2
 | **申请级并发**：同一申请被对话、确认、审核同时修改 | Redis 锁 `SET NX PX` + 随机 owner_token + TTL/3 续期 + Lua 比较释放；提交前检查锁归属；MySQL revision/status CAS 是最终正确性兜底 | [`app/application/turn_lock.py`](app/application/turn_lock.py)、[`app/application/orchestrator.py`](app/application/orchestrator.py) |
 | **幂等与重复建单**：重试请求重复确认、重复审核或重复建单 | `Idempotency-Key` 持久化 processing claim 与首次响应；请求体 SHA-256 防止同键不同请求；条件 UPDATE + `tickets.application_id` 唯一 | [`app/application/idempotency.py`](app/application/idempotency.py)、[`app/application/applications.py`](app/application/applications.py)、[`app/application/reviews.py`](app/application/reviews.py)、[`app/domain/models.py`](app/domain/models.py) |
 | **流式一致性**：回复已发出但状态没提交、或失败后留下半截回复 | 模型输出 `AgentTurnProposal` → 网关校验并 CAS 提交 → 成功后发 `application.updated` → `message.delta`；校验失败只有 `turn.error`，没有半截回复 | [`app/agent/schemas.py`](app/agent/schemas.py)、[`app/application/orchestrator.py`](app/application/orchestrator.py) |
-| **过载保护**：单用户刷接口、模型调用打满资源 | Redis 用户级固定窗口限流（429 + `Retry-After`）；每 worker 模型信号量 + 有界等待队列；订单查单不进入模型队列 | [`app/application/rate_limit.py`](app/application/rate_limit.py)、[`app/application/model_gate.py`](app/application/model_gate.py)、[`app/api/routes.py`](app/api/routes.py) |
+| **过载保护**：单用户刷接口、模型调用打满资源 | 对话在申请锁前做 Redis Lua 令牌桶判定；突发直接放行，不足但等待 `≤ max_soft_wait_ms`（默认 3s）时预扣令牌并经 SSE 发 `rate_limit_waiting`，等待期间不占申请锁；超界返回 429 + `Retry-After`，创建申请始终快速失败，幂等重放不扣额度；每 worker 模型信号量 + 有界等待队列，订单查单不进入模型队列 | [`app/application/rate_limit.py`](app/application/rate_limit.py)、[`app/application/orchestrator.py`](app/application/orchestrator.py)、[`app/application/model_gate.py`](app/application/model_gate.py)、[`app/api/routes.py`](app/api/routes.py) |
 | **长对话事实漂移**：线程或旧上下文携带过期字段 | 每轮调用前重读 MySQL 最新申请快照；Codex thread 仅提供对话连续性；`thread/resume` 失败自动新建线程并从业务状态重建 | [`app/application/conversations.py`](app/application/conversations.py)、[`app/agent/prompt.py`](app/agent/prompt.py)、[`app/application/orchestrator.py`](app/application/orchestrator.py) |
 
 只读工具：`get_order_context`、`list_open_applications`、`load_skill`、`read_policy`。  
@@ -82,7 +82,8 @@ stateDiagram-v2
 
 | 验证项 | 结果（实测） | 复现入口 |
 | --- | --- | --- |
-| 自动化测试 | **61 passed**：54 项 SQLite + 真实 Redis 7；7 项真实 MySQL 8 集成测试 | 见下方命令 |
+| 自动化测试 | **66 passed**：59 项 SQLite + 真实 Redis 7；7 项真实 MySQL 8 集成测试 | 见下方命令 |
+| Redis 令牌桶 / 柔性等待 | 突发容忍、令牌补充、预扣槽位与超界拒绝；等待期间不占申请锁，SSE 先发 `rate_limit_waiting`，断连立即取消 | [`tests/test_rate_limit.py`](tests/test_rate_limit.py) |
 | 双 worker 并发/幂等 E2E | `tickets=1`，`confirm_audits=2`（两个申请各 1 条确认审计），`idempotency_records=3`；Redis 锁跨 worker 生效，并发确认/审核只产生一次业务写入 | [`scripts/e2e_phase3.py`](scripts/e2e_phase3.py) |
 | 真实模型提供方 E2E（DeepSeek 示例） | `final_status=approved`、`messages=6`；首轮调用 `load_skill`、`read_policy`，跨轮恢复线程并切换诉求 | [`scripts/e2e_deepseek.py`](scripts/e2e_deepseek.py) |
 | 订单直查压测 | 2000/2000 成功；**785.4 RPS**；p50 60.72 ms、p95 80.37 ms、p99 90.55 ms | [`scripts/load_test.py`](scripts/load_test.py) |
@@ -150,5 +151,5 @@ uv sync && uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ### 路线图
 
 - Redis 分布式模型信号量或集中式模型调度，实现跨 worker 的全局并发上限。
-- 用户级限流从固定窗口演进为滑动窗口/令牌桶，并补充跨 worker 的模型队列指标。
+- 为令牌桶补充自适应速率与限流观测指标，并补充跨 worker 的模型队列指标。
 - 生产部署加固：独立进程用户/容器、出站网络白名单与密钥托管。

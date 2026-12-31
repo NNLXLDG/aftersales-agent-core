@@ -63,9 +63,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     rate_limiter = UserRateLimiter(
         redis,
-        window_seconds=settings.rate_limit_window_seconds,
-        create_limit=settings.rate_limit_create_requests,
-        model_limit=settings.rate_limit_model_turns,
+        rate=settings.rate_limit_rate_per_second,
+        burst=settings.rate_limit_burst,
+        max_soft_wait_ms=settings.rate_limit_max_soft_wait_ms,
     )
     model_gate = ModelConcurrencyGate(
         max_concurrent=settings.model_max_concurrency,

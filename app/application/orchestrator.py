@@ -4,7 +4,7 @@ import asyncio
 import logging
 import random
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -85,6 +85,21 @@ class TurnLease:
         return self.lock.token
 
 
+@dataclass(frozen=True, slots=True)
+class TurnAdmission:
+    """A turn that has passed user-level rate limiting.
+
+    When ``wait_ms`` is positive the caller must emit the waiting status and
+    wait before calling :meth:`acquire_turn_lease`; no application lock or
+    model-queue slot is held during that wait. For an immediate reservation the
+    lease is already present.
+    """
+
+    turn_id: str
+    wait_ms: int
+    lease: TurnLease | None = None
+
+
 class AgentTurnOrchestrator:
     """Validates and commits an Agent proposal before sending any visible reply."""
 
@@ -112,7 +127,14 @@ class AgentTurnOrchestrator:
         self.model_gate = model_gate
         self._rng = random.Random()
 
-    async def acquire_turn(self, principal: Principal, application_id: str) -> TurnLease:
+    async def admit_turn(self, principal: Principal, application_id: str) -> TurnAdmission:
+        """Authorize and apply the user-level model-turn budget before any lock.
+
+        A soft-wait decision returns without holding the application lock or a
+        model slot. The SSE layer can then emit ``rate_limit_waiting`` and wait
+        before asking for those resources.
+        """
+
         view = await asyncio.to_thread(
             self.applications.get_application,
             principal,
@@ -125,6 +147,25 @@ class AgentTurnOrchestrator:
                 current_revision=view.revision,
                 current_status=view.status,
             )
+        decision = await self.rate_limiter.reserve_model_turn(principal.user_id)
+        turn_id = new_id("turn")
+        if decision.wait_ms > 0:
+            return TurnAdmission(turn_id=turn_id, wait_ms=decision.wait_ms)
+        lease = await self.acquire_turn_lease(principal, application_id)
+        return TurnAdmission(turn_id=turn_id, wait_ms=0, lease=lease)
+
+    async def acquire_turn_lease(
+        self,
+        principal: Principal,
+        application_id: str,
+    ) -> TurnLease:
+        """Acquire the application lock, then a model queue slot.
+
+        The caller must already have passed user-level rate limiting. Redis is
+        deliberately not held during a soft rate-limit wait: the wait happens
+        before this method is called.
+        """
+
         lock = await self.locks.acquire(application_id)
         if lock is None:
             raise conflict(
@@ -153,12 +194,55 @@ class AgentTurnOrchestrator:
                 current_status=view.status,
             )
         try:
-            await self.rate_limiter.check_model_turn(principal.user_id)
             model_ticket = await self.model_gate.reserve()
         except BaseException:
             await lock.release()
             raise
         return TurnLease(view=view, lock=lock, model_ticket=model_ticket)
+
+    async def wait_for_rate_limit(
+        self,
+        wait_ms: int,
+        *,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    ) -> bool:
+        """Wait for a reserved token-bucket slot.
+
+        Returns False if the client disconnected while waiting. The caller must
+        then skip acquiring the application lock and model queue slot.
+        """
+
+        if wait_ms <= 0:
+            return True
+        deadline = time.monotonic() + wait_ms / 1000
+        while True:
+            if is_disconnected is not None and await is_disconnected():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            await asyncio.sleep(min(0.025, remaining))
+
+    def rate_limit_waiting_event(self, turn_id: str, wait_ms: int) -> dict[str, Any]:
+        return self._status(
+            turn_id,
+            "rate_limit_waiting",
+            wait_ms=wait_ms,
+            max_soft_wait_ms=self.rate_limiter.max_soft_wait_ms,
+        )
+
+    @staticmethod
+    def turn_error_event(turn_id: str, exc: AppError) -> dict[str, Any]:
+        return {
+            "event": "turn.error",
+            "data": {
+                "turn_id": turn_id,
+                "code": exc.code,
+                "message": exc.message,
+                "retryable": bool(exc.extra.get("retryable", False)),
+                **{key: value for key, value in exc.extra.items() if key != "retryable"},
+            },
+        }
 
     async def release_turn(self, lease: TurnLease) -> bool:
         released_model = True
@@ -275,9 +359,10 @@ class AgentTurnOrchestrator:
         message: str,
         *,
         lease: TurnLease,
+        turn_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         started_at = time.monotonic()
-        turn_id = new_id("turn")
+        turn_id = turn_id or new_id("turn")
         view = lease.view
 
         yield self._event(

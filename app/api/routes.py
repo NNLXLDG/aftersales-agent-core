@@ -15,7 +15,7 @@ from app.auth import (
     require_reviewer,
 )
 from app.container import Services
-from app.errors import conflict
+from app.errors import AppError, conflict
 from app.schemas import (
     ApplicationCreate,
     ApplicationView,
@@ -159,26 +159,69 @@ def get_application(
 async def stream_agent_message(
     application_id: str,
     payload: TurnMessageRequest,
+    request: Request,
     principal: Principal = Depends(require_customer),
     services: Services = Depends(get_services),
 ) -> StreamingResponse:
-    lease = await services.agent.acquire_turn(principal, application_id)
+    # User-level rate limiting happens before the application lock. A soft
+    # wait is handled inside the SSE stream so the client sees progress while
+    # no Redis lock or model-queue slot is held.
+    admission = await services.agent.admit_turn(principal, application_id)
+    lease_box = [admission.lease]
+
+    async def release_current_lease() -> None:
+        lease = lease_box[0]
+        lease_box[0] = None
+        if lease is not None:
+            await services.agent.release_turn(lease)
 
     async def event_stream():
-        agent_stream = services.agent.stream_turn(
-            principal,
-            application_id,
-            payload.message,
-            lease=lease,
-        )
         try:
-            async for event in agent_stream:
-                yield _sse(event)
-        finally:
+            if admission.wait_ms > 0:
+                yield _sse(
+                    services.agent.rate_limit_waiting_event(
+                        admission.turn_id,
+                        admission.wait_ms,
+                    )
+                )
+                waiting = await services.agent.wait_for_rate_limit(
+                    admission.wait_ms,
+                    is_disconnected=request.is_disconnected,
+                )
+                if not waiting:
+                    return
+                try:
+                    lease = await services.agent.acquire_turn_lease(
+                        principal,
+                        application_id,
+                    )
+                except AppError as exc:
+                    yield _sse(
+                        services.agent.turn_error_event(
+                            admission.turn_id,
+                            exc,
+                        )
+                    )
+                    return
+                lease_box[0] = lease
+
+            lease = lease_box[0]
+            if lease is None:
+                return
+            agent_stream = services.agent.stream_turn(
+                principal,
+                application_id,
+                payload.message,
+                lease=lease,
+                turn_id=admission.turn_id,
+            )
             try:
-                await agent_stream.aclose()
+                async for event in agent_stream:
+                    yield _sse(event)
             finally:
-                await services.agent.release_turn(lease)
+                await agent_stream.aclose()
+        finally:
+            await release_current_lease()
 
     try:
         return StreamingResponse(
@@ -188,13 +231,10 @@ async def stream_agent_message(
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             },
-            background=BackgroundTask(
-                services.agent.release_turn,
-                lease,
-            ),
+            background=BackgroundTask(release_current_lease),
         )
     except Exception:
-        await services.agent.release_turn(lease)
+        await release_current_lease()
         raise
 
 
